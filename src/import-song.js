@@ -37,6 +37,7 @@
     harmonicBufs: [],   // 钢琴 / 吉他 / 其他（兼容旧逻辑，和声计算仍用合并结果）
     stems: [],          // 分轨清单：[{role, name, buffer|midi}] —— 一个文件一条轨，混音不算分轨
     midiFiles: [],      // 已解析的 MIDI 文件：[{name, tracks:[...]}]（P1 外部转写入口）
+    gtpFiles: [],       // 已解析的 GTP 吉他谱：[{name, bpm, meter, tracks:[{name, notes:[{pitch,t,dur,vel}]}]}]
     result: null,       // 分析结果（含 hits / bass / chords / song）
     playing: null,      // 'stem' | 'chart' | null
     sourceNode: null,
@@ -279,10 +280,11 @@
   function addFiles(files) {
     if (!files.length) return;
     if (!App.ctx) { toastWarn('请先点击页面任意处启动音频引擎'); return; }
-    // MIDI / CSV（外部转写工具产物）不进音频解码链：单独解析成「轨」
+    // MIDI / CSV / GTP（外部转写工具或吉他谱产物）不进音频解码链：单独解析成「轨」
     var midis = files.filter(function (f) { return /\.midi?$/i.test(f.name); });
     var csvs = files.filter(function (f) { return /\.csv$/i.test(f.name); });
-    var audios = files.filter(function (f) { return !/\.(midi?|csv)$/i.test(f.name); });
+    var gtps = files.filter(function (f) { return /\.(gtp|gp3|gp4|gp5)$/i.test(f.name); });
+    var audios = files.filter(function (f) { return !/\.(midi?|csv|gtp|gp3|gp4|gp5)$/i.test(f.name); });
     state.files = state.files.concat(audios.map(function (f) {
       return { file: f, name: f.name, role: guessRole(f.name), buffer: null, duration: 0 };
     }));
@@ -292,6 +294,7 @@
       if (!it.role) it.role = state.files.length === 1 ? 'mixed' : 'other';
     });
     if (midis.length) parseMidiFiles(midis);
+    if (gtps.length) parseGtpFiles(gtps);
     // Basic Pitch 会同时输出 .mid 和 .csv：同名的 CSV 直接跳过（MIDI 信息更全）
     var midiBases = {};
     midis.forEach(function (f) { midiBases[stripExt(f.name).toLowerCase()] = 1; });
@@ -326,6 +329,160 @@
   }
 
   /** MIDI 文件 → 解析成轨（P1：外部转写工具产物，按本曲网格量化） */
+  /* ================= GTP（吉他谱）导入 =================
+   * GTP 的音符位置本身就是精确的拍位（不像 MIDI 要猜网格），
+   * 所以这里不做「对齐/量化」那一套 —— 直接按它自己的拍号速度铺成轨。
+   * 解析结果转成与 MIDI 一样的形状，后面 buildSong 就不用改。
+   */
+  function parseGtpFiles(gtps) {
+    if (!BS.gtp) { toastWarn('GTP 模块未加载'); return; }
+    setStatus('解析 GTP 中 …');
+    var chain = Promise.resolve();
+    gtps.forEach(function (f) {
+      chain = chain.then(function () {
+        return readArrayBuffer(f).then(function (ab) {
+          var parsed = null;
+          try {
+            parsed = BS.gtp.parse(ab, { name: stripExt(f.name) });
+          } catch (e) {
+            log('GTP 解析失败：' + f.name + '（' + (e && e.message ? e.message : '未知错误') + '）');
+            return;
+          }
+          if (!parsed || !parsed.tracks || !parsed.tracks.length) {
+            log('GTP 里没有音符：' + f.name);
+            return;
+          }
+          var bpm = parsed.bpm || 120;
+          var spb = 60 / bpm;
+          var base = stripExt(f.name);
+          var solo = parsed.tracks.length === 1;
+          var hint = noteFileRole(base);
+          var tracks = parsed.tracks.filter(function (t) { return t.notes && t.notes.length; });
+          state.gtpFiles.push({
+            name: f.name,
+            bpm: bpm,
+            meter: { num: (parsed.timeSignature || [4, 4])[0], den: (parsed.timeSignature || [4, 4])[1] },
+            key: parsed.key || 'C',
+            tracks: tracks.map(function (t) {
+              return {
+                name: solo ? base : (base + ' · ' + (t.name || '轨')),
+                role: hint.role, toneId: hint.toneId, label: hint.label,
+                notes: t.notes.map(function (n) {
+                  return {
+                    pitch: n.pitch,
+                    t: n.beat * spb,                 // 拍 → 秒
+                    dur: Math.max(0.05, n.len * spb),
+                    vel: n.vel === undefined ? 0.85 : n.vel
+                  };
+                })
+              };
+            })
+          });
+          log('GTP 已解析：' + f.name + '（' + bpm + ' BPM · ' +
+            (parsed.timeSignature || []).join('/') + ' · ' + tracks.length + ' 轨）');
+        });
+      });
+    });
+    chain.then(function () {
+      if (!state.gtpFiles.length) return;
+      /* 只有 GTP（没有音频、没有 MIDI）→ 直接铺谱；
+         和音频一起时留给「开始分析」合并（音频的 BPM 是真值，GTP 拍位要换算）。 */
+      if (!state.files.length && !state.midiFiles.length) {
+        analyzeGtpOnly(state.gtpFiles);
+      } else {
+        renderFileList();
+        log('GTP 已加入：点「开始分析」可与音频一起出谱');
+      }
+    });
+  }
+
+  /**
+   * GTP 轨 → 编曲用的音符轨。
+   * 音符在 state.gtpFiles 里存的是**秒**（t / dur），这里换算成「拍」。
+   * @param targetSpb 目标速度的每拍秒数（60/bpm）—— 与 GTP 自带速度不同时用它换算
+   */
+  function buildGtpTracks(gtpStems, targetSpb) {
+    var spbOut = targetSpb || 0.5;
+    var tracks = [];
+    (gtpStems || []).forEach(function (s, si) {
+      (s.tracks || []).forEach(function (t) {
+        if (!t.notes || !t.notes.length) return;
+        var notes = t.notes.map(function (n) {
+          return {
+            beat: n.t / spbOut,
+            len: Math.max(0.25, n.dur / spbOut),
+            pitch: n.pitch, vel: n.vel
+          };
+        });
+        notes.sort(function (a, b) { return a.beat - b.beat; });
+        tracks.push({
+          name: t.name || ('GTP ' + (si + 1)),
+          role: t.role || 'synth',
+          toneId: t.toneId || 'acousticGuitar',
+          notes: notes
+        });
+      });
+    });
+    return tracks;
+  }
+
+  /** GTP 结果直接成谱（位置本来就是拍位，不用对齐） */
+  function analyzeGtpOnly(gtpStems) {
+    stopPlayback();
+    state.busy = true;
+    setEnabled(false);
+    setProgress(0.5, '铺 GTP 谱面');
+    try {
+      var bpm = Math.round((gtpStems[0].bpm || 120) * 10) / 10;
+      var spb = 60 / bpm;
+      var meter = gtpStems[0].meter || { num: 4, den: 4 };
+      var barBeats = Math.max(1, Math.round(meter.num * 4 / meter.den));
+      var grid = 0.25;                      // GTP 的最小单位是八分音符 → 网格 1/4 拍
+
+      var tracks = buildGtpTracks(gtpStems, spb);
+
+      var endBeat = 0;
+      tracks.forEach(function (t) {
+        t.notes.forEach(function (n) { endBeat = Math.max(endBeat, n.beat + n.len); });
+      });
+      var lengthBars = Math.max(1, Math.ceil(endBeat / barBeats));
+
+      var res = {
+        bpm: bpm, spb: spb, meter: { num: barBeats, den: 4, phase: 0 },
+        barBeats: barBeats, grid: grid, lengthBars: lengthBars,
+        totalBeats: endBeat, hits: [], song: null, counts: {},
+        bass: null, bassNotes: [], chords: [], chordSegs: [],
+        key: null, padNotes: [], source: 'gtp', onsets: 0,
+        durationSec: endBeat * spb,
+        vocalTracks: [], harmonicTracks: [], midiTracks: tracks,
+        midiAlign: {
+          gridLabel: '1/4', biasMs: 0, residualMs: 0, hit: 1, confident: true,
+          meter: meter.num + '/' + meter.den, tempoCount: 1
+        },
+        confidence: {
+          overall: 1, tempo: 1, meter: 1, align: 1, classes: 0, chords: 0, bass: 0,
+          residualMs: 0, gridMs: grid * spb * 1000, ambiguousTempo: false
+        },
+        barScores: [], biasSec: 0, phaseBeats: 0, beatTimes: [], peaks: []
+      };
+      res.song = buildSong(res);
+      state.result = res;
+      applyResultToUI(res);
+      log('GTP 导入：' + tracks.length + ' 轨 · ' + bpm + ' BPM · ' +
+        meter.num + '/' + meter.den + ' · ' + lengthBars + ' 小节（位置按原谱的拍位，未做量化）');
+      setProgress(null);
+      setStatus('已就绪 · ' + bpm + ' BPM · ' + barBeats + '/4', 'ok');
+      setEnabled(true);
+    } catch (err) {
+      console.error(err);
+      setProgress(null);
+      setStatus('GTP 分析失败', 'warn');
+      setEnabled(true);
+    } finally {
+      state.busy = false;
+    }
+  }
+
   function parseMidiFiles(midis) {
     if (!BS.midi) { toastWarn('MIDI 解析模块未加载'); return; }
     setStatus('解析 MIDI 中 …');
@@ -615,6 +772,42 @@
         els.fileList.appendChild(row);
       });
     });
+
+    // GTP 吉他谱：一条 GTP 轨 = 一条音轨
+    state.gtpFiles.forEach(function (gf, gi) {
+      gf.tracks.forEach(function (t, ti) {
+        var row = document.createElement('div');
+        row.className = 'im-file';
+
+        var name = document.createElement('span');
+        name.className = 'im-fname';
+        name.textContent = (gf.tracks.length > 1 ? gf.name + ' · ' : '') + t.name;
+        name.title = gf.name + ' → ' + t.name;
+        row.appendChild(name);
+
+        var info = document.createElement('span');
+        info.className = 'im-fdur';
+        info.textContent = 'GTP · ' + (t.label || '吉他') + ' · ' + t.notes.length + ' 音 · ' +
+          (gf.bpm || 120) + ' BPM';
+        row.appendChild(info);
+
+        var del = document.createElement('button');
+        del.className = 'im-fdel';
+        del.textContent = '✕';
+        del.title = '移除';
+        del.addEventListener('click', function () {
+          gf.tracks.splice(ti, 1);
+          if (!gf.tracks.length) state.gtpFiles.splice(gi, 1);
+          syncBuffers();
+          renderFileList();
+          if (!state.files.length && !state.midiFiles.length && !state.gtpFiles.length) {
+            setEnabled(false); setStatus('—');
+          }
+        });
+        row.appendChild(del);
+        els.fileList.appendChild(row);
+      });
+    });
   }
 
   function fmtDur(sec) {
@@ -631,6 +824,7 @@
     state.harmonicBufs = [];
     state.stems = [];
     state.midiFiles = [];
+    state.gtpFiles = [];
     state.viewSec = 0;
     state.viewStart = 0;
     syncZoomLabel();
@@ -651,6 +845,8 @@
     var drumSrc = state.drumsBuf || state.mixedBuf;
     var midiStems = labeledStems().filter(function (s) { return s.role === 'midi'; });
     if (!drumSrc) {
+      // 只有 GTP（没有音频）：谱面位置本身就是拍位，直接铺谱，不做量化对齐
+      if (state.gtpFiles.length) { analyzeGtpOnly(state.gtpFiles); return; }
       // 只有 MIDI（没有音频）：用 MIDI 自带的速度直接建网格，不走音频分析
       if (midiStems.length) { analyzeMidiOnly(midiStems); return; }
       toastWarn(state.bassBuf || state.harmonicBufs.length
@@ -679,6 +875,17 @@
         state.files.forEach(function (f) {
           if (f.buffer && (f.role === 'drums')) res.stemName = f.name;
         });
+        /* GTP 与音频同时导入：音频的 BPM 是真值，GTP 的拍位按它换算后并入 */
+        if (state.gtpFiles.length) {
+          var gtpTracks = buildGtpTracks(state.gtpFiles, 60 / res.bpm);
+          if (gtpTracks.length) {
+            res.midiTracks = (res.midiTracks || []).concat(gtpTracks);
+            res.song = buildSong(res);
+            var gtpNotes = gtpTracks.reduce(function (a, t) { return a + t.notes.length; }, 0);
+            log('GTP 谱面已并入：' + gtpTracks.length + ' 轨 · ' + gtpNotes +
+              ' 音（按音频速度 ' + res.bpm.toFixed(1) + ' BPM 换算拍位）');
+          }
+        }
         applyResultToUI(res);
         /* MIDI 与音频同时导入时：MIDI 的速度/拍号是「真值」，
            音频估计常带零点几 BPM 的尾差（99.7 / 100.3），以 MIDI 为准。 */

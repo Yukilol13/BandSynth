@@ -264,7 +264,10 @@
     if (ev.track && ev.track.pan !== undefined) part.pan = ev.track.pan;
     var voice = part.noteOn(ev.pitch, vel, when, {
       glide: ev.glide, glideFrom: ev.glideFrom, vib: ev.vib, vibRate: ev.vibRate,
-      gain: tv
+      gain: tv,
+      /* 音符时长：声部靠它判断「音符是不是比采样还长」——
+         短采样弹长音节时，开了延音尾音就继续响并缓慢变弱。 */
+      duration: ev.duration
     });
     if (!voice) return;
     this._rememberVoice(ev.trackIndex, voice);

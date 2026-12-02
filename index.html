@@ -206,6 +206,10 @@
           <button id="agAddTrack" class="btn small" title="新建音轨：可选声部音轨或鼓组音轨">＋ 音轨</button>
           <button id="agDelTrack" class="btn small" title="删除当前音轨（Ctrl+Z 可撤销）">− 音轨</button>
         </div>
+        <div class="kb-group">
+          <label class="mini-label">导出</label>
+          <button id="agExportGtp" class="btn small" title="把当前编曲导出成 Guitar Pro 谱（.gtp 文本，可再导入回本项目）">导出 GTP</button>
+        </div>
         <span class="mini-hint" id="agStatus">—</span>
       </div>
 
@@ -307,10 +311,10 @@
     <!-- 导入成谱：音频 → 分轨归类 → 自动生成鼓谱 → 写入编曲 -->
     <section class="stage stage-import" id="stageImport">
       <div class="im-toolbar">
-        <label class="btn primary im-pick" id="imPick" title="可多选：一个分轨文件对应一条音轨（鼓/贝斯/人声/钢琴/吉他/其他各自独立，人声不会被并进和声轨）；也可拖入 .mid/.csv（Basic Pitch 等外部转写工具产物，按本曲网格量化，模型按音高分的多通道会自动合并）；只给整首混音时只能出鼓谱">
-          ＋ 导入音频 / 分轨
+        <label class="btn primary im-pick" id="imPick" title="可多选：一个分轨文件对应一条音轨（鼓/贝斯/人声/钢琴/吉他/其他各自独立，人声不会被并进和声轨）；也可拖入 .mid/.csv（Basic Pitch 等外部转写工具产物，按本曲网格量化，模型按音高分的多通道会自动合并）与 .gtp/.gp3/.gp4/.gp5（Guitar Pro 吉他谱：位置本身是拍位，直接铺谱不做量化）；只给整首混音时只能出鼓谱">
+          ＋ 导入音频 / 分轨 / 吉他谱
           <input type="file" id="imFile" multiple
-                 accept="audio/*,video/*,.mid,.midi,.csv,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.weba,.mp4,.m4v,.mov,.webm">
+                 accept="audio/*,video/*,.mid,.midi,.csv,.gtp,.gp3,.gp4,.gp5,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.weba,.mp4,.m4v,.mov,.webm">
         </label>
         <button id="imAnalyze" class="btn">开始分析</button>
         <span class="mini-hint" id="imStatus">—</span>
@@ -512,6 +516,7 @@
 
 <script src="src/core.js"></script>
 <script src="src/loader.js"></script>
+<script src="src/bake.js"></script>
 <script src="src/pitch.js"></script>
 <script src="src/tone.js"></script>
 <script src="src/engine.js"></script>
@@ -540,6 +545,7 @@
 <script src="src/app-arranger.js"></script>
 <script src="src/analysis.js"></script>
 <script src="src/midi.js"></script>
+<script src="src/gtp.js"></script>
 <script src="src/import-song.js"></script>
 <script>
 // 顶部舞台切换

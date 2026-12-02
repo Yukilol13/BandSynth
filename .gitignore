@@ -2,7 +2,7 @@
 test-*.js
 tmp-*
 shot-*.png
-.chrome-test-profile-*/
+.chrome-test-profile*/
 
 # ── 工具 / IDE 产物 ────────────────────────────────────────
 .codebuddy/

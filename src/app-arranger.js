@@ -33,7 +33,7 @@
       'agEditSolo', 'agEditSoloWrap', 'agStackCount',
       'agEditZoomYIn', 'agEditZoomYOut',
       'agInstrument', 'agInstTitle', 'agInstHint', 'agInstBody',
-      'agInstOctDown', 'agInstOctUp'];
+      'agInstOctDown', 'agInstOctUp', 'agExportGtp'];
     ids.forEach(function (id) { els[id] = document.getElementById(id); });
   }
 
@@ -776,6 +776,7 @@
     els.agPlay.addEventListener('click', playArrangement);
     els.agStop.addEventListener('click', stopArrangement);
     els.agRecord.addEventListener('click', toggleRecord);
+    if (els.agExportGtp) els.agExportGtp.addEventListener('click', exportGtp);
 
     fillChordOptions();
   }
@@ -2741,6 +2742,26 @@
     if (AG.editor) AG.editor.render();
     renderAgStatus();
     return arr;
+  }
+
+  /** 导出 GTP（Guitar Pro 谱文本）：编曲 → .gtp，可再导入回来 */
+  function exportGtp() {
+    var data = arrangerToJSON();
+    if (!data) { toast('还没有编曲内容'); return; }
+    if (!BS.gtp) { toastWarn('GTP 模块未加载'); return; }
+    var res;
+    try {
+      res = BS.gtp.buildAscii(data, { artist: 'BandSynth' });
+    } catch (e) {
+      console.error(e);
+      toastWarn('导出 GTP 失败：' + (e && e.message ? e.message : e));
+      return;
+    }
+    var name = String(data.name || '编曲').replace(/[\\/:*?"<>|]/g, '_') || '编曲';
+    var blob = new Blob([res.text], { type: 'text/plain;charset=utf-8' });
+    U.download(blob, name + '.gtp');
+    var extra = res.stats.skipped ? ('，' + res.stats.skipped + ' 个音超出吉他音域已跳过') : '';
+    toast('已导出 GTP：' + res.stats.tracks + ' 轨 · ' + res.stats.notes + ' 音' + extra);
   }
 
   /* ---------------- 声部变动 ---------------- */

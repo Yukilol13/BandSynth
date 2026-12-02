@@ -44,6 +44,10 @@
       pitchMode: 'varispeed',    // varispeed | stretch（锁时长）
       stretchQuality: 'medium',
       amp: { attack: 0.005, decay: 0.12, sustain: 0.8, release: 0.18, gain: 0.9 },
+      /* 延音尾音（秒）：短促采样弹长音节时，音符结束后声音**缓慢变弱**地延续。
+         ⚠️ 这是「一次触发 + 尾音衰减」，不是重复触发采样：
+         音符期间采样源继续走（烘焙过的循环区无缝），结束后按 tail 慢慢淡到 0。 */
+      tail: 0,
       filter: {
         type: 'lowpass', cutoff: 18000, resonance: 0.8,
         /* lowCut 只对 bandpass 生效：低切（高通边）频率。
@@ -101,6 +105,7 @@
     this.amp.decay = clampNum(this.amp.decay, 0.001, 20, 0.12);
     this.amp.sustain = clampNum(this.amp.sustain, 0, 1, 0.8);
     this.amp.release = clampNum(this.amp.release, 0.005, 20, 0.18);
+    this.tail = clampNum(this.tail, 0, 12, 0);
     this.filter.cutoff = clampNum(this.filter.cutoff, 10, 22000, 18000);
     this.filter.lowCut = clampNum(this.filter.lowCut, 10, 22000, 200);
     this.filter.resonance = clampNum(this.filter.resonance, 0.0001, 1000, 0.8);
@@ -277,6 +282,12 @@
     /* 音符比采样长时**不自动循环**：发声到哪由声部「播放模式」决定 ——
        单次 = 采样自己播完；门控 = 到音符末尾收尾（采样先完就停）；循环 = 一直循环。 */
 
+    /* 音符时长（秒）：编曲/序列器知道每个音有多长。
+       延音尾音要用它判断「音符是不是比采样还长」。 */
+    var noteDur = (typeof opts.duration === 'number' && isFinite(opts.duration) && opts.duration > 0)
+      ? opts.duration : 0;
+    var tailSec = this.tail > 0 ? this.tail : 0;
+
     /* --- 节点链 --- */
     var vca = ctx.createGain();
     vca.gain.value = 0.0001;
@@ -367,10 +378,18 @@
       if (!isFinite(r) || r <= 0) r = 1;
       node.playbackRate.value = Math.min(Math.max(r, 1/128), 128);
 
-      if (this.mode === 'loop') {
+      /* 循环：循环模式本来就循环；单次模式 + 延音尾音时也循环 ——
+         「一次触发」指的是只 noteOn 一次（不是把采样重复敲一遍），
+         声音靠同一个源继续走 + 结束后缓慢变弱来延续。
+         烘焙过的采样循环区是交叉淡化过的，接缝听不出来。 */
+      if (this.mode === 'loop' || (this.mode === 'oneshot' && tailSec > 0)) {
         node.loop = true;
         node.loopStart = startOffset;
-        node.loopEnd = playBuffer.duration;
+        /* 循环终点用选区终点（原来用整个 buffer 时长，裁剪过的采样会循环到
+           裁剪区外面 → 循环里混进了被裁掉的声音）。
+           stretch 模式下 playBuffer 是重采样后的新 buffer，选区信息对它无效 → 用它的全长。 */
+        var loopEnd = (playBuffer !== range.buffer) ? playBuffer.duration : range.end;
+        node.loopEnd = Math.max(startOffset + 0.01, loopEnd);
       }
 
       node.connect(f1);
@@ -456,9 +475,34 @@
        停之前先做 30ms 淡出 —— 直接 stop 是硬切，采样结尾还有电平时会
        「戛然而止」，听起来像被掐断（还会爆音）。 */
     if (this.mode === 'oneshot') {
-      var stopAt = when + naturalDur;
-      try { vca.gain.setTargetAtTime(0.0001, Math.max(when + 0.005, stopAt - 0.03), 0.008); }
-      catch (e) { /* noop */ }
+      /* 单次模式：采样自己播完就结束（音符时值不管，音符比采样长也不循环）。
+         停之前先做 30ms 淡出 —— 直接 stop 是硬切，采样结尾还有电平时会
+         「戛然而止」，听起来像被掐断（还会爆音）。
+
+         ⚠️ 开了「延音尾音」时的行为（这是短采样弹长音节的关键）：
+           · 音符比采样长 → 采样源继续走（同一个源，不重复触发），
+             音符结束后再**缓慢变弱** tail 秒。
+           · 音符比采样短 → 采样播完后也按 tail 缓慢淡出，不硬切。
+           两种情况都只 noteOn 一次 —— 绝不把采样「哒哒哒」重复敲。 */
+      var naturalEnd = when + naturalDur;
+      var noteEnd = noteDur > 0 ? when + noteDur : naturalEnd;
+      var stopAt;
+      if (tailSec > 0) {
+        /* 尾音从「声音该结束的时候」开始缓慢变弱：
+           音符比采样长 → 从音符结束开始（采样继续走）；
+           否则从采样自然结束开始（不硬切，慢慢淡掉）。 */
+        var fadeStart = Math.max(when + 0.005,
+          (noteDur > 0 && noteEnd > naturalEnd) ? noteEnd : naturalEnd);
+        stopAt = fadeStart + tailSec;
+        try {
+          vca.gain.cancelScheduledValues(fadeStart);
+          vca.gain.setTargetAtTime(0.0001, fadeStart, Math.max(0.01, tailSec / 3));
+        } catch (e) { /* noop */ }
+      } else {
+        stopAt = naturalEnd;
+        try { vca.gain.setTargetAtTime(0.0001, Math.max(when + 0.005, stopAt - 0.03), 0.008); }
+        catch (e) { /* noop */ }
+      }
       for (var j = 0; j < sources.length; j++) {
         try { sources[j].stop(stopAt + 0.02); } catch (e) { /* noop */ }
       }
@@ -550,7 +594,9 @@
     voice.released = true;
     when = when === undefined ? this.ctx.currentTime : when;
     if (!isFinite(when)) when = this.ctx.currentTime;
-    var rel = Math.max(0.01, this.amp.release);
+    /* 延音尾音：释音之后**再接一段慢慢消失的尾巴**（相加，不是取最大）。
+       尾音是「一次发声的延续」，不是重复触发采样。 */
+    var rel = Math.max(0.01, this.amp.release + (this.tail > 0 ? this.tail : 0));
     var g = voice.vca.gain;
     try {
       if (!holdParamAt(g, when)) {

@@ -1086,6 +1086,22 @@
     rootRow.appendChild(rootHint);
     p1.add(rootRow);
 
+    /* 烘焙：把采样做成「适合演奏」的音色
+       （裁首尾静音 → 找可循环区间并交叉淡化 → 软压缩动态）。
+       烘焙后自动切到「循环」模式：短采样也能像长音一样持续演奏。 */
+    var bakeRow = W.row();
+    var bakeBtn = document.createElement('button');
+    bakeBtn.className = 'btn small';
+    bakeBtn.textContent = '烘焙成演奏音色';
+    bakeBtn.title = '一键把当前采样做成适合演奏的音色：裁掉首尾静音、找可循环区间并做无缝交叉淡化、压缩动态让力度可控';
+    bakeBtn.addEventListener('click', function () { bakePart(part, bakeBtn); });
+    bakeRow.appendChild(bakeBtn);
+    var bakeHint = document.createElement('span');
+    bakeHint.className = 'mini-label';
+    bakeHint.textContent = '短采样烘焙后能弹长音节';
+    bakeRow.appendChild(bakeHint);
+    p1.add(bakeRow);
+
     var modeSeg = W.segment({
       label: '播放模式',
       options: [
@@ -1269,6 +1285,15 @@
     row5.appendChild(W.knob({ label: 'A.持续', min: 0, max: 1, value: part.amp.sustain, default: 0.8, onChange: function (v) { part.amp.sustain = v; } }).el);
     row5.appendChild(W.knob({ label: 'A.释音', min: 0.005, max: 5, value: part.amp.release, default: 0.18, unit: 's', onChange: function (v) { part.amp.release = v; } }).el);
     p3.add(row5);
+
+    /* 延音尾音：短促采样弹长音节时，音符结束后声音继续「缓慢变弱」。
+       ⚠️ 是一次发声的延续（同一个采样源继续走），不是把采样重复触发。 */
+    var rowTail = W.row();
+    rowTail.appendChild(W.knob({
+      label: '延音尾音', min: 0, max: 8, value: part.tail, default: 0, unit: 's',
+      onChange: function (v) { part.tail = v; }
+    }).el);
+    p3.add(rowTail);
 
     /* 播放模式提示：三种模式在编曲/导出与键盘上的行为都不同，写明免得以为无效。
        单次：采样整段播完，音符时值不影响长度（编曲里也不循环补满）
@@ -1700,6 +1725,41 @@
     var notes = [];
     for (var n = 36; n <= 96; n += 3) notes.push(n);
     BS.pitchAlgo.prewarm(App.ctx, part.buffer, part.id, notes, part.rootNote, part.transpose, part.fine, part.stretchQuality);
+  }
+
+  /* ================= 音色烘焙 =================
+   * 把加载进来的采样做成「适合演奏」的音色：
+   *   ① 裁掉首尾静音 ② 找可循环区间 + 交叉淡化（无缝） ③ 软压缩动态
+   * 烘焙后默认切到「循环」模式 —— 短采样（打击乐、咔哒）也能弹长音节。
+   * 「延音尾音」（part.tail）负责音符结束后的缓慢变弱，二者配套使用。
+   */
+  function bakePart(part, btn) {
+    if (!part || !part.buffer) { toast('这个声部还没有采样，先选一个'); return; }
+    if (!BS.bake) { toast('烘焙模块没加载'); return; }
+    var oldLabel = btn ? btn.textContent : '烘焙成演奏音色';
+    if (btn) { btn.disabled = true; btn.textContent = '烘焙中…'; }
+    /* 让浏览器先把「烘焙中」画出来（互相关要跑几百毫秒） */
+    setTimeout(function () {
+      var res = null, err = null;
+      try {
+        res = BS.bake.bake(App.ctx, part.buffer, {});
+      } catch (e) { err = e; }
+      if (btn) { btn.disabled = false; btn.textContent = oldLabel; }
+      if (err || !res || !res.buffer) {
+        toast('烘焙失败：' + (err ? err.message : '采样太短或没有可用内容'));
+        return;
+      }
+      var oldName = part.bufferName || '采样';
+      part.setBuffer(res.buffer, oldName + ' [烘焙]');
+      part.startSec = 0;
+      part.endSec = res.buffer.duration;
+      /* 烘焙过的音色按「循环」用：短采样才能当长音弹 */
+      part.mode = 'loop';
+      part._modeUser = true;
+      BS.pitchAlgo.invalidate();          // 素材换了，音高缓存作废
+      renderPartEditor();
+      toast('烘焙完成：' + (res.notes.length ? res.notes.join('；') : '已处理'));
+    }, 30);
   }
 
   /* ================= 采样原声高识别 =================
