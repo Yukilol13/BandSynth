@@ -2603,11 +2603,16 @@
       }
 
       if (partIndex < 0) {
-        /* ③ 没有合适声部 → 建一个**空声部**（只有名字，没有音色/采样）。
-           不自动套内置音色、不查采样库预设：音色让用户自己挑，
-           否则一个「孙燕姿 - 我不难过_人声」的轨会被塞个钢琴音色，还得手动改。 */
-        var np = App.engine.addPart({ name: trackName });
-        partIndex = App.engine.parts.length - 1;
+        /* ③ 没有对应声部 → 退回**第一个声部**，不新建声部。
+           导入不应该凭空多出一堆空声部（用户看到一堆没音色的轨更烦，还要一个个清）；
+           想让某条轨用别的音色，自己加声部、再在轨头改「绑定声部」即可。
+           一个声部都没有时才不得不新建一个（否则这条轨无处安放）。 */
+        if (App.engine.parts.length) {
+          partIndex = 0;
+        } else {
+          App.engine.addPart({ name: trackName });
+          partIndex = App.engine.parts.length - 1;
+        }
         partByName[trackName] = partIndex;
         unmatched.push(trackName);
       }
