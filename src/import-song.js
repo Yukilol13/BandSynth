@@ -364,9 +364,14 @@
             meter: { num: (parsed.timeSignature || [4, 4])[0], den: (parsed.timeSignature || [4, 4])[1] },
             key: parsed.key || 'C',
             tracks: tracks.map(function (t) {
+              /* 角色优先用 GTP 轨自己的名字/弦数判断（鼓轨、贝斯轨），
+                 判断不出来才退回文件名提示 */
+              var role = t.role || hint.role;
+              var toneId = t.toneId || hint.toneId;
+              var label = role === 'drum' ? '鼓' : (role === 'bass' ? '贝斯' : hint.label);
               return {
                 name: solo ? base : (base + ' · ' + (t.name || '轨')),
-                role: hint.role, toneId: hint.toneId, label: hint.label,
+                role: role, toneId: toneId, label: label,
                 notes: t.notes.map(function (n) {
                   return {
                     pitch: n.pitch,
@@ -1951,6 +1956,7 @@
     buildSong: buildSong,
     writeToArranger: writeToArranger,
     stop: stopPlayback,
+    clear: clearAll,
     state: state,
     /* 测试用：直接喂 AudioBuffer */
     analyzeBuffers: function (drums, mixed, params) {
